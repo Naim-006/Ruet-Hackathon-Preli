@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from app.keywords import (
@@ -39,9 +40,9 @@ _MAX_CALLS_PER_RULESET = int(os.environ.get("GEMINI_MAX_CALLS", "6"))
 _MODELS = [
     m for m in [
         os.environ.get("GEMINI_MODEL", "").strip(),
+        "gemini-flash-latest",
         "gemini-2.5-flash",
         "gemini-2.0-flash",
-        "gemini-flash-latest",
     ] if m
 ]
 
@@ -65,8 +66,21 @@ def reset_budget() -> None:
     _budget.calls = 0
 
 
+def _api_key() -> str:
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        return key
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if env_path.is_file():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and line.startswith("GEMINI_API_KEY="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
 def enabled() -> bool:
-    return bool(os.environ.get("GEMINI_API_KEY", "").strip())
+    return bool(_api_key())
 
 
 _PROMPT = """You translate ONE condition clause from a bank fraud rule into a JSON condition tree.
@@ -121,7 +135,7 @@ def _build_prompt(clause: str) -> str:
 
 
 def _call_gemini(prompt: str) -> str | None:
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    key = _api_key()
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
@@ -131,7 +145,7 @@ def _call_gemini(prompt: str) -> str | None:
         for attempt in range(2):
             req = urllib.request.Request(
                 url, data=body, method="POST",
-                headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                headers={"Content-Type": "application/json", "X-goog-api-key": key},
             )
             try:
                 with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:
@@ -141,9 +155,12 @@ def _call_gemini(prompt: str) -> str | None:
                 if e.code == 404:          # model name not available -> try next model
                     log.warning("gemini model %s not found", model)
                     break
-                if e.code in (429, 500, 502, 503) and attempt == 0:
-                    time.sleep(1.0)
-                    continue
+                if e.code in (429, 500, 502, 503):
+                    if attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                    log.warning("gemini model %s http %s, trying next model", model, e.code)
+                    break
                 log.warning("gemini http %s", e.code)
                 return None
             except Exception as e:          # timeout, DNS, bad body
