@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from app.keywords import OPERATORS
+from app import llm_fallback
+from app.keywords import AGE_BANDS, ALL_EVENT_TYPES, ENTRY_MODES, OPERATORS, RAILS, SEGMENTS, VERDICTS
 from app.validation import CompiledRule, CompiledRuleset
 
 
@@ -769,6 +770,31 @@ def _parse_leaf(clause: str) -> dict[str, Any]:
     raise CompilationError(f"Unrecognized leaf condition: {clause}")
 
 
+_SUSPECT_VALUE_RE = re.compile(
+    r"\d|\b(?:above|over|exceed\w*|greater|higher|below|under|fewer|lower|more|less|least|most|than|between)\b",
+    re.IGNORECASE,
+)
+_SUSPECT_CLAUSE_RE = re.compile(r"\b(?:unless|except|excluding|other\s+than\s+when|only\s+if|but\s+not)\b", re.IGNORECASE)
+
+
+_KNOWN_ENUM_VALUES = AGE_BANDS | ALL_EVENT_TYPES | ENTRY_MODES | RAILS | SEGMENTS | VERDICTS
+
+
+def _looks_misparsed(clause: str, leaf: dict[str, Any]) -> bool:
+    """Heuristics for silent misparses that should get a second opinion."""
+    masked, _ = _mask_quotes(clause)
+    if _SUSPECT_CLAUSE_RE.search(masked):
+        return True
+    if leaf.get("op") in ("eq", "neq") and isinstance(leaf.get("value"), str):
+        val = leaf["value"]
+        if val in _KNOWN_ENUM_VALUES:
+            return False
+        quoted = f'"{val}"' in clause or f"'{val}'" in clause or f"\u201c{val}\u201d" in clause
+        if not quoted and _SUSPECT_VALUE_RE.search(val):
+            return True
+    return False
+
+
 def _parse_condition(cond_text: str) -> dict[str, Any]:
     """Recursively parse an English condition into the Rule AST."""
     s = _strip_outer_fillers(cond_text)
@@ -836,7 +862,19 @@ def _parse_condition(cond_text: str) -> dict[str, Any]:
     if len(or_parts) > 1:
         return {"any": [_parse_condition(p) for p in or_parts]}
 
-    return _parse_leaf(s)
+    try:
+        leaf = _parse_leaf(s)
+        if _looks_misparsed(s, leaf):
+            # Parser "succeeded" but probably misread it: prefer Gemini, else keep parser result.
+            ast = llm_fallback.parse_clause(s)
+            return ast if ast is not None else leaf
+        return leaf
+    except CompilationError:
+        # Deterministic parser gave up on this clause: ask Gemini (backup only).
+        ast = llm_fallback.parse_clause(s)
+        if ast is None:
+            raise
+        return ast
 
 
 def _validate_compiled_ast(node: Any, depth: int = 0) -> None:
@@ -889,6 +927,7 @@ def compile_ruleset(rules_obj: dict[str, Any]) -> CompiledRuleset:
     default_decision = default_obj["decision"]
     default_reason = default_obj["reason"]
 
+    llm_fallback.reset_budget()
     compiled_rules: list[CompiledRule] = []
     for raw_rule in rules_obj.get("rules", []):
         if not raw_rule.get("enabled", True):

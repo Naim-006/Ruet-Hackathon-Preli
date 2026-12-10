@@ -47,3 +47,11 @@ docker run -p 8000:8000 -e PORT=8000 night-watch
 
 ## AI Coding Assistants Used
 - Google Antigravity (Gemini) — used for architecture design, implementation, and test verification.
+
+## Gemini backup (hybrid mode)
+- `app/llm_fallback.py` is called **only** when the deterministic parser rejects a condition clause, or its result looks misread (e.g. `amount is above 50000` parsed as a string, or the clause has `unless`/`except`).
+- Decision, reason, freeze and stop are never decided by the LLM, so rules missing a stop clause or outcome still return `422 COMPILATION_FAILED`.
+- Gemini output is validated (known keywords, operator, value types, enum values); unknown keywords become missing facts, same as the parser.
+- Set `GEMINI_API_KEY` to enable. Without it, behaviour is identical to the pure deterministic compiler.
+- Optional: `GEMINI_MODEL` (default tries gemini-2.5-flash, gemini-2.0-flash, gemini-flash-latest), `GEMINI_TIMEOUT_S` (6), `GEMINI_MAX_CALLS` per ruleset (6).
+- Live check: `GEMINI_API_KEY=... python check_gemini.py`
