@@ -1,19 +1,11 @@
-"""Deterministic English-to-Rule-AST compiler (+ optional LLM fallback) for Night Watch."""
+"""Deterministic English-to-Rule-AST compiler for Night Watch."""
 
 from __future__ import annotations
 
-import json
-import os
 import re
-import urllib.request
 from typing import Any
 
-from app.keywords import (
-    ALL_FACT_KEYWORDS,
-    DECISIONS,
-    FRAUD_REASONS,
-    OPERATORS,
-)
+from app.keywords import OPERATORS
 from app.validation import CompiledRule, CompiledRuleset
 
 
@@ -186,15 +178,28 @@ def _extract_outcome_and_condition(text: str) -> tuple[str, str, str, bool, bool
     return cond_text, dec_raw, reason, freeze if dec_raw == "DECLINE" else False, stop
 
 
-def _looks_like_clause_start(tail: str) -> bool:
-    tl = tail.lstrip().lower()
-    starters = (
-        "the ", "it's ", "it is ", "this ", "a ", "an ", "both ", "either ",
-        "all of ", "any ", "their ", "whether ", "customer", "account",
-        "payee", "counterparty", "beneficiary", "merchant", "card", "device",
-        "amount", "login", "sim ", "password", "mfs ", "bill ", "transfer",
+def _is_list_item_prefix(tail: str) -> bool:
+    """Return True if tail starts with a plausible list element rather than a new condition clause."""
+    tl = tail.lstrip()
+    if re.match(r"^(?:__Q\d+__|the\s+number\s+-?\d+|the\s+string\s+__Q\d+__|-?\d+|true\b|false\b|null\b)", tl, flags=re.IGNORECASE):
+        return True
+    tlow = tl.lower()
+    enum_prefixes = (
+        "npsb", "beftn", "rtgs", "internal", "online", "pos", "point of sale",
+        "fraud", "legit", "student", "salaried", "business", "elderly",
+        "expat family", "general", "18-25", "26-35", "36-45", "46-59", "60+",
+        "login", "device change", "sim swap", "password reset", "beneficiary add",
+        "transfer", "mfs cash-out", "card payment", "bill payment", "salary credit",
+        "incoming remittance", "analyst verdict",
     )
-    return any(tl.startswith(st) for st in starters)
+    for ep in enum_prefixes:
+        if tlow.startswith(ep):
+            after = tlow[len(ep):]
+            if not after or after[0] in (",", " ", ".", ";"):
+                # Make sure it's not "transfer is ..." / "login worked..."
+                if not re.match(r"^\s+(?:is|was|equals|worked|succeeded|has|had|in|made)\b", after):
+                    return True
+    return False
 
 
 def _split_respecting_groups(text: str, mode: str) -> list[str]:
@@ -266,7 +271,7 @@ def _split_respecting_groups(text: str, mode: str) -> list[str]:
 
             if in_list_context:
                 m_list_end = re.match(r"(?:,\s*(?:and|or)\s+|\s+(?:and|or)\s+)", masked[i:], flags=re.IGNORECASE)
-                if m_list_end and _looks_like_clause_start(masked[i + m_list_end.end():]):
+                if m_list_end and not _is_list_item_prefix(masked[i + m_list_end.end():]):
                     in_list_context = False
                 else:
                     i += 1
@@ -282,6 +287,13 @@ def _split_respecting_groups(text: str, mode: str) -> list[str]:
                         or tail.startswith("less")
                         or tail.startswith("null")
                         or head.endswith("missing")
+                        or (
+                            re.search(r"\b(?:earlier|latest|recent|transfer|transfers|login|logins|city)\b\s*$", head)
+                            and re.match(
+                                r"^(?:logins?|transfers?|mfs\s+cash-?outs?|cash-?outs?|card\s+payments?|bill\s+payments?|districts?)\b",
+                                tail,
+                            )
+                        )
                     ):
                         i += 1
                         continue
@@ -378,37 +390,37 @@ def _identify_fact(subject: str) -> str:
     # 1. "Minutes since ..." features
     if "sim" in sl and ("swap" in sl or "swapped" in sl or "replaced" in sl):
         return "f.mins_since_sim_swap"
-    if "device change" in sl or ("moved" in sl and "old device" in sl) or ("changed" in sl and "device" in sl and "minutes" in sl):
+    if ("device change" in sl or ("moved" in sl and "old device" in sl) or ("changed" in sl and "device" in sl)) and ("minutes" in sl or "ago" in sl or "since" in sl) and "new device" not in sl and "device after" not in sl:
         return "f.mins_since_device_change"
-    if "password" in sl and "reset" in sl and ("minutes" in sl or "ago" in sl or "since" in sl):
+    if "password" in sl and "reset" in sl and ("minutes" in sl or "ago" in sl or "since" in sl) and "method" not in sl:
         return "f.mins_since_reset"
     if "beneficiary" in sl and ("minutes" in sl or "ago" in sl or "since" in sl or "added" in sl):
         return "counterparty.mins_since_beneficiary_add"
     if ("failed" in sl or "unsuccessful" in sl) and ("login" in sl or "log in" in sl) and (
-        "since" in sl or "latest" in sl or "last" in sl or "ago" in sl
-    ) and ("times" not in sl and "number of" not in sl and "count" not in sl):
+        "since" in sl or "latest" in sl or "last" in sl or "most recent" in sl or "ago" in sl
+    ) and ("times" not in sl and "number of" not in sl and not re.search(r"\bcount\b", sl) and "device" not in sl):
         return "f.mins_since_fail"
     if ("succeeded" in sl or "successful" in sl or "worked" in sl) and ("login" in sl or "log in" in sl) and (
-        "since" in sl or "latest" in sl or "last" in sl or "ago" in sl
+        "since" in sl or "latest" in sl or "last" in sl or "most recent" in sl or "ago" in sl
     ):
         return "f.mins_since_login"
-    if ("since" in sl or "latest" in sl or "ago" in sl) and ("outgoing payment" in sl or ("mfs cash-out" in sl and "bill payment" in sl)):
+    if ("since" in sl or "latest" in sl or "last" in sl or "most recent" in sl or "ago" in sl) and ("outgoing payment" in sl or ("mfs cash-out" in sl and "bill payment" in sl)) and ("sum" not in sl and "total" not in sl and "number of" not in sl and not re.search(r"\bcount\b", sl)):
         return "f.mins_since_out"
 
     # 2. Latest earlier fields
-    if ("latest" in sl or "last" in sl) and "memo" in sl:
+    if ("latest" in sl or "last" in sl or "most recent" in sl) and "memo" in sl:
         if "mfs" in sl or "cash-out" in sl or "cashout" in sl or "outgoing" in sl:
             return "f.last_out_memo"
         return "f.last_memo"
-    if ("latest" in sl or "last" in sl) and "password" in sl and "reset" in sl and "method" in sl:
+    if ("latest" in sl or "last" in sl or "most recent" in sl) and "password" in sl and "reset" in sl and "method" in sl:
         return "f.last_reset_method"
-    if ("latest" in sl or "last" in sl) and ("new device" in sl or "device after" in sl) and "device change" in sl:
+    if ("latest" in sl or "last" in sl or "most recent" in sl) and ("new device" in sl or "device after" in sl) and "device change" in sl:
         return "f.new_device"
 
     # 3. Windowed features
     if mins is not None:
         if "failed" in sl or "failed to log in" in sl or "unsuccessful login" in sl:
-            if "same device" in sl or "this device" in sl or "from the device" in sl:
+            if "same device" in sl or "this device" in sl or "from the device" in sl or "of the device" in sl:
                 return "f.dev_fail_30m" if mins == 30 else f"unknown.dev_fail_{mins}m"
             if mins == 25:
                 return "f.failed_25m"
@@ -419,10 +431,10 @@ def _identify_fact(subject: str) -> str:
         if "agent" in sl and ("different" in sl or "distinct" in sl or "unique" in sl):
             return "f.agents_90m" if mins == 90 else f"unknown.agents_{mins}m"
 
-        if ("customer" in sl or "people" in sl) and ("different" in sl or "distinct" in sl) and "device" in sl:
+        if ("different customers" in sl or "different people" in sl or "distinct customers" in sl or "same device" in sl) and "device" in sl and ("customer" in sl or "people" in sl):
             return "f.dev_people_60m" if mins == 60 else f"unknown.dev_people_{mins}m"
 
-        if "device" in sl and ("different" in sl or "distinct" in sl) and "customer" in sl:
+        if ("different devices" in sl or "distinct devices" in sl or "different values of event.device_id" in sl or "same customer" in sl) and "device" in sl and "customer" in sl:
             return "f.devices_60m" if mins == 60 else f"unknown.devices_{mins}m"
 
         if "device" in sl and "10000" in sl:
@@ -431,26 +443,28 @@ def _identify_fact(subject: str) -> str:
         if "customer" in sl and ("transfer" in sl and "login" in sl) and ("sum" in sl or "total" in sl):
             return "f.cust_amt_60m" if mins == 60 else f"unknown.cust_amt_{mins}m"
 
+        if ("never paid" in sl or "new payee" in sl or "first seen" in sl or "first-seen" in sl) and ("sum" in sl or "total" in sl) and "transfer" in sl:
+            return "f.out_new_sum_90m" if mins == 90 else f"unknown.out_new_sum_{mins}m"
+
         if ("payee" in sl or "beneficiary" in sl or "counterparty" in sl) and (
-            "different" in sl or "distinct" in sl or "sender" in sl or "payer" in sl or "account" in sl
-        ) and ("transfer" in sl or "sent" in sl or "paid" in sl):
+            "different" in sl or "distinct" in sl or "unique" in sl or "sender" in sl or "payer" in sl
+        ) and ("transfer" in sl or "sent" in sl or "paid" in sl or "sender" in sl or "payer" in sl):
+            no_cur = any(k in sl for k in ("does not count", "doesn't count", "not counting"))
+            inc = (not no_cur) and any(k in sl for k in ("including this", "also counts", "this transfer", "including the current", "current event also counts"))
             if mins == 30:
                 return "f.cp_senders_30m"
             if mins == 15:
                 return "f.senders_15m"
             if mins == 60:
-                inc = any(k in sl for k in ("including this", "also counts", "this transfer", "including the current"))
                 return "f.senders_to_cp_60m" if inc else "f.payers_60m"
             return f"unknown.cp_senders_{mins}m"
-
-        if ("never paid" in sl or "new payee" in sl) and ("sum" in sl or "total" in sl) and "transfer" in sl:
-            return "f.out_new_sum_90m" if mins == 90 else f"unknown.out_new_sum_{mins}m"
 
         # Outgoing sums and counts (4 kinds) MUST be checked before single-type card/bill/mfs
         # because outgoing payments always mention "(transfers, MFS cash-outs, card payments or bill payments)"
         if ("sum" in sl or "total" in sl) and ("outgoing" in sl or ("transfer" in sl and "bill payment" in sl)):
             if mins == 30:
-                inc = any(k in sl for k in ("including this", "also counts", "including the current"))
+                no_cur = any(k in sl for k in ("does not count", "doesn't count", "not counting"))
+                inc = (not no_cur) and any(k in sl for k in ("including this", "also counts", "including the current", "current event also counts"))
                 return "f.out_sum_30m_inc" if inc else "f.out_sum_30m"
             if mins in (15, 60, 90):
                 return f"f.out_sum_{mins}m"
@@ -532,6 +546,12 @@ def _identify_fact(subject: str) -> str:
         return "event.customer.home_geo"
     if "customer id" in sl or "customer's id" in sl:
         return "event.customer.id"
+    if ("beneficiary" in sl or "saved payee" in sl or "saved as a payee" in sl) and "bank" in sl:
+        return "event.beneficiary.bank"
+    if ("beneficiary" in sl or "saved payee" in sl or "saved as a payee" in sl) and "name" in sl:
+        return "event.beneficiary.name"
+    if "beneficiary" in sl or "saved payee" in sl or "saved as a payee" in sl:
+        return "event.beneficiary.account_id"
     if "payee's account" in sl or "payee account" in sl or "counterparty account" in sl:
         return "event.counterparty.account_id"
     if "payee's bank" in sl or "payee bank" in sl or "counterparty bank" in sl:
@@ -540,12 +560,6 @@ def _identify_fact(subject: str) -> str:
         return "event.counterparty.name"
     if "first paid this payee" in sl or "first seen" in sl:
         return "event.counterparty.first_seen"
-    if "beneficiary" in sl and "bank" in sl:
-        return "event.beneficiary.bank"
-    if "beneficiary" in sl and "name" in sl:
-        return "event.beneficiary.name"
-    if "beneficiary" in sl or "saved as a payee" in sl:
-        return "event.beneficiary.account_id"
     if ("merchant" in sl and "category" in sl) or "what the merchant sells" in sl:
         return "event.merchant.category"
     if "merchant" in sl and "country" in sl:
@@ -578,7 +592,7 @@ def _identify_fact(subject: str) -> str:
         return "event.method"
     if "login" in sl and ("worked" in sl or "succeeded" in sl or "success" in sl):
         return "event.success"
-    if "ref_seq" in sl or "earlier event the verdict is about" in sl:
+    if "ref_seq" in sl or "referenced seq" in sl or "earlier event the verdict is about" in sl or ("seq" in sl and "earlier event" in sl):
         return "event.ref_seq"
     if "verdict" in sl:
         return "event.verdict"
@@ -847,95 +861,25 @@ def _validate_compiled_ast(node: Any, depth: int = 0) -> None:
         raise CompilationError("Unknown AST node")
 
 
-def _compile_with_llm_if_available(rule_text: str) -> dict[str, Any] | None:
-    """Optional Gemini / OpenAI fallback if API key is configured in environment."""
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not gemini_key and not openai_key:
-        return None
-
-    system_prompt = (
-        "Translate the Night Watch English fraud rule into exact JSON: "
-        '{"when": <condition>, "then": {"decision": "APPROVE"|"HOLD"|"DECLINE", '
-        '"reason": "ACCOUNT_TAKEOVER"|"MULE_ACTIVITY"|"SOCIAL_ENGINEERING_SCAM"|"CARD_TESTING"|"DORMANT_REACTIVATION"|"NONE", '
-        '"freeze": bool}, "stop": bool}. '
-        f"Valid keywords: {sorted(ALL_FACT_KEYWORDS)}. "
-        "Valid ops: eq, neq, gt, gte, lt, lte, in, not_in, contains_any, is_missing. "
-        "Unknown facts not in valid keywords should use 'unknown.<name>'. Return ONLY valid JSON."
-    )
-
-    try:
-        if gemini_key:
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"gemini-2.5-flash:generateContent?key={gemini_key}"
-            )
-            body = json.dumps({
-                "contents": [{"parts": [{"text": f"{system_prompt}\n\nRule: {rule_text}"}]}],
-                "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
-            }).encode("utf-8")
-            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=4.5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                txt = data["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = json.loads(txt)
-        else:
-            url = "https://api.openai.com/v1/chat/completions"
-            body = json.dumps({
-                "model": "gpt-4o-mini",
-                "temperature": 0,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": rule_text},
-                ],
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=body,
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {openai_key}"},
-            )
-            with urllib.request.urlopen(req, timeout=4.5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                parsed = json.loads(data["choices"][0]["message"]["content"])
-
-        _validate_compiled_ast(parsed["when"])
-        then = parsed["then"]
-        if then.get("decision") not in DECISIONS or then.get("reason") not in FRAUD_REASONS:
-            return None
-        if not isinstance(parsed.get("stop"), bool):
-            return None
-        return parsed
-    except Exception:
-        return None
-
-
 def compile_rule_text(rule_text: str) -> dict[str, Any]:
-    """Compile one English rule text to {when, then, stop}."""
+    """Compile one English rule text to {when, then, stop} deterministically."""
     if rule_text in _RULE_CACHE:
         return _RULE_CACHE[rule_text]
 
-    try:
-        cond_text, decision, reason, freeze, stop = _extract_outcome_and_condition(rule_text)
-        when_ast = _parse_condition(cond_text)
-        _validate_compiled_ast(when_ast)
-        compiled = {
-            "when": when_ast,
-            "then": {
-                "decision": decision,
-                "reason": reason,
-                "freeze": freeze,
-            },
-            "stop": stop,
-        }
-        _RULE_CACHE[rule_text] = compiled
-        return compiled
-    except CompilationError:
-        llm_res = _compile_with_llm_if_available(rule_text)
-        if llm_res is not None:
-            _RULE_CACHE[rule_text] = llm_res
-            return llm_res
-        raise
+    cond_text, decision, reason, freeze, stop = _extract_outcome_and_condition(rule_text)
+    when_ast = _parse_condition(cond_text)
+    _validate_compiled_ast(when_ast)
+    compiled = {
+        "when": when_ast,
+        "then": {
+            "decision": decision,
+            "reason": reason,
+            "freeze": freeze,
+        },
+        "stop": stop,
+    }
+    _RULE_CACHE[rule_text] = compiled
+    return compiled
 
 
 def compile_ruleset(rules_obj: dict[str, Any]) -> CompiledRuleset:

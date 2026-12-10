@@ -6,7 +6,7 @@ Real-time HTTP fraud rule engine for **RUET CSE Fest 2K27 — Byte City AI Hacka
 - **Language:** Python 3.12+
 - **Web Framework:** FastAPI + Uvicorn (single async worker for lock-safe in-memory per-session state)
 - **Validation & Modeling:** Pydantic / Python `dataclasses`
-- **Rule Compilation:** Deterministic English-to-Rule-AST compiler built around the Night Watch Rule Language conventions (`Rule Language §1.7` & `§2`), with optional LLM fallback (`GEMINI_API_KEY` or `OPENAI_API_KEY`) and per-text memoization.
+- **Rule Compilation:** Pure deterministic English-to-Rule-AST compiler built around the Night Watch Rule Language conventions (`Rule Language §1.7` & `§2`), with zero external API dependencies and per-text memoization.
 
 ## Architecture Overview
 - [app/main.py](app/main.py): FastAPI endpoints `GET /health` and `POST /decide`.
