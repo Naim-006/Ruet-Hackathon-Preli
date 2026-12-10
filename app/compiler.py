@@ -21,12 +21,19 @@ No LLM, no network, no per-sample hard-coding.  Results are memoised by text.
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+from app.ai_helper import (
+    AIRuleInterpreter,
+    get_ai_interpreter,
+    has_minimum_rule_cues,
+    validate_ai_rule_payload,
+)
 from app.keywords import DECISIONS, FRAUD_REASONS
 from app.validation import CompiledRule, CompiledRuleset, is_strict_int
 
@@ -1167,10 +1174,12 @@ def identify_fact(subject: str, filters: list[tuple[str, int]] | None = None, fu
 _CTX = threading.local()
 _CTX.quotes = []
 
+_AI_CACHE_LOCK = threading.Lock()
+_AI_RULE_CACHE: dict[str, str] = {}
+
 
 @lru_cache(maxsize=2048)
 def _compile_text_cached(text: str) -> tuple[str, Any]:
-    import json
     p = _prepare(text)
     _CTX.quotes = p.quotes
     cond, decision, reason, freeze, stop = _split_outcome(p)
@@ -1179,13 +1188,65 @@ def _compile_text_cached(text: str) -> tuple[str, Any]:
     return json.dumps({"when": when, "then": {"decision": decision, "reason": reason, "freeze": freeze}, "stop": stop}), None
 
 
-def compile_rule_text(text: str) -> dict[str, Any]:
-    """Compile one spoken rule into {when, then:{decision, reason, freeze}, stop}."""
-    import json
+def _try_ai_compile(text: str, ai_interpreter: AIRuleInterpreter | None) -> dict[str, Any]:
+    if not has_minimum_rule_cues(text):
+        raise CompilationError("rule text lacks required decision/reason/stop cues")
+
+    use_cache = ai_interpreter is None
+    if use_cache:
+        with _AI_CACHE_LOCK:
+            cached = _AI_RULE_CACHE.get(text)
+            if cached is not None:
+                return json.loads(cached)
+        interpreter = get_ai_interpreter()
+    else:
+        interpreter = ai_interpreter
+
+    if interpreter is None:
+        raise CompilationError("AI fallback disabled or unconfigured")
+
+    try:
+        raw = interpreter.interpret_rule(text)
+    except Exception as exc:  # noqa: BLE001 - AI errors must never crash compilation
+        raise CompilationError(f"AI rule interpretation failed: {exc}") from exc
+
+    if raw is None:
+        raise CompilationError("AI returned no interpretation")
+
+    try:
+        validated = validate_ai_rule_payload(raw, text)
+    except ValueError as exc:
+        raise CompilationError(f"AI output failed validation: {exc}") from exc
+
+    if use_cache:
+        with _AI_CACHE_LOCK:
+            if len(_AI_RULE_CACHE) >= 2048:
+                _AI_RULE_CACHE.clear()
+            _AI_RULE_CACHE[text] = json.dumps(validated)
+    return validated
+
+
+def compile_rule_text(
+    text: str,
+    *,
+    ai_interpreter: AIRuleInterpreter | None = None,
+) -> dict[str, Any]:
+    """Compile one spoken rule into {when, then:{decision, reason, freeze}, stop}.
+
+    Runs the deterministic Python parser first; only if it raises CompilationError
+    and optional AI assistance is configured/provided does it invoke AI + strict
+    Pydantic/semantic validation.
+    """
     if not isinstance(text, str) or not text.strip():
         raise CompilationError("empty rule text")
-    out, _ = _compile_text_cached(text)
-    return json.loads(out)
+    try:
+        out, _ = _compile_text_cached(text)
+        return json.loads(out)
+    except CompilationError as primary_err:
+        try:
+            return _try_ai_compile(text, ai_interpreter)
+        except CompilationError:
+            raise primary_err from None
 
 
 def _validate(node: Any, depth: int) -> None:
@@ -1200,7 +1261,11 @@ def _validate(node: Any, depth: int) -> None:
         raise CompilationError("bad leaf")
 
 
-def compile_ruleset(rules_obj: dict[str, Any]) -> CompiledRuleset:
+def compile_ruleset(
+    rules_obj: dict[str, Any],
+    *,
+    ai_interpreter: AIRuleInterpreter | None = None,
+) -> CompiledRuleset:
     """Compile a full ruleset; raises CompilationError if any enabled rule fails."""
     if not isinstance(rules_obj, dict):
         raise CompilationError("ruleset is not an object")
@@ -1227,7 +1292,7 @@ def compile_ruleset(rules_obj: dict[str, Any]) -> CompiledRuleset:
             # Disabled rules are skipped completely: no need to understand them.
             compiled.append(CompiledRule(rid, prio, False, {"all": []}, "APPROVE", "NONE", False, False))
             continue
-        c = compile_rule_text(r.get("text", ""))
+        c = compile_rule_text(r.get("text", ""), ai_interpreter=ai_interpreter)
         compiled.append(CompiledRule(
             id=rid, priority=prio, enabled=True, when=c["when"],
             decision=c["then"]["decision"], reason=c["then"]["reason"],
