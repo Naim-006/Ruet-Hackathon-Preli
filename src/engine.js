@@ -29,7 +29,6 @@ function newSession(ev) {
     next: 1,
     responses: new Map(), // seq -> { status, body, hash }
     pending: new Map(), // seq -> { ev, hash, waiters: [] }
-    givenUp: new Set(),
     timer: null,
     lastSeen: Date.now(),
   };

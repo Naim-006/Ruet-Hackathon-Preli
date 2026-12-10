@@ -92,6 +92,18 @@ test('duplicates, payload mismatch, stale seq after gap', async () => {
   assert.deepEqual(await post(transfer(s, 3, 3, 1000)), { status: 409, body: { error: 'STALE_SEQ' } });
 });
 
+test('two consecutive lost events cost one gap timeout, not two', async () => {
+  const s = newSid();
+  await start(s, [], { gap: 300 });
+  const t0 = Date.now();
+  const r = await post(transfer(s, 4, 4, 1000)); // seqs 2 and 3 never arrive
+  const took = Date.now() - t0;
+  assert.ok(took >= 250 && took < 550, `took ${took} ms`);
+  assert.equal(r.body.balance_after, 99000);
+  assert.deepEqual((await post(transfer(s, 2, 2, 1000))).body, { error: 'STALE_SEQ' });
+  assert.deepEqual((await post(transfer(s, 3, 3, 1000))).body, { error: 'STALE_SEQ' });
+});
+
 test('out-of-order wave is applied in seq order', async () => {
   const s = newSid();
   await start(s, [], { gap: 2000 });

@@ -39,12 +39,36 @@ function store(session, seq, hash, res) {
   session.responses.set(seq, { status: res.status, body: res.body, hash });
 }
 
+// Best-effort answer when processing an event threw unexpectedly.
+function safeFallback(session, ev) {
+  if (!MONEY_IN.has(ev.type) && !MONEY_OUT.has(ev.type)) {
+    return { status: 200, body: { decision: 'ACK', reason_codes: ['NONE'], matched_rules: [], actions: [] } };
+  }
+  const acct = session.accounts.get(ev.account_id);
+  return {
+    status: 200,
+    body: {
+      decision: MONEY_IN.has(ev.type) ? 'APPROVE' : session.defaultOutcome.decision,
+      reason_codes: [MONEY_IN.has(ev.type) ? 'NONE' : session.defaultOutcome.reason],
+      matched_rules: [], actions: [], balance_after: acct ? acct.balance : null, facts: {},
+      explanation: 'Internal error while evaluating this event; answered with the ruleset default.',
+    },
+  };
+}
+
 // Process the next expected event(s) while they are available.
 function drain(session) {
   while (session.pending.has(session.next)) {
     const p = session.pending.get(session.next);
     session.pending.delete(session.next);
-    const res = processEvent(session, p.ev);
+    let res;
+    try {
+      res = processEvent(session, p.ev);
+    } catch (e) {
+      // Never let one event stall the night: answer it, keep its seq's turn, move on.
+      console.error(`processEvent failed (session ${session.id}, seq ${p.ev.seq})`, e);
+      res = safeFallback(session, p.ev);
+    }
     store(session, p.ev.seq, p.hash, res);
     session.next += 1;
     for (const w of p.waiters) w(res);
@@ -63,9 +87,11 @@ function armTimer(session) {
   const forSeq = session.next;
   const timer = setTimeout(() => {
     session.timer = null;
-    if (session.next === forSeq && !session.pending.has(forSeq)) {
-      session.givenUp.add(forSeq);
-      session.next += 1;
+    if (session.next === forSeq && !session.pending.has(forSeq) && session.pending.size > 0) {
+      // Give up the whole gap at once: every missing seq below the lowest waiting one.
+      let lowest = Infinity;
+      for (const s of session.pending.keys()) if (s < lowest) lowest = s;
+      session.next = lowest;
     }
     drain(session);
   }, session.gapMs);

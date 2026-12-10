@@ -9,7 +9,7 @@ It is one HTTP service with two endpoints. The grader streams simulated banking 
 - compiles the risk desk's **spoken English rules** into exact rules;
 - returns the single correct decision, synchronously.
 
-It uses Node.js (18 or later) and has **zero dependencies**: only `http` from the standard library. There is no database and no external API. The rule compiler is a deterministic, hand-written parser, so the same night always produces the same answers.
+It uses Node.js (18 or later) and has **zero dependencies**: only `http` from the standard library. `requirements.txt` only documents this; there are no pip packages. There is no database and no external API. The rule compiler is a deterministic, hand-written parser, so the same night always produces the same answers.
 
 ## Endpoints
 
@@ -64,18 +64,30 @@ An error returns `400 | 409 | 422` with `{"error":"<CODE>"}`. The codes are `MAL
 4. Parse the grouping skeleton: `both … and`, `either … or`, `all of these:`, `any one of these:`, `three things:`, `it is not the case that`.
 5. Map each leaf to a keyword by meaning. For a feature, it identifies the measure, event kinds, key, filter, window and whether the current event counts, then looks the feature up in the table. Something the table does not define (a risk score, an undefined window) becomes a fact that always reads as missing, as Rule Language §1.6 item 5 requires.
 
+## Tests
+
+| File | What it covers |
+|---|---|
+| `test/mechanics.test.js` | Validation codes, duplicates, `PAYLOAD_MISMATCH`, gap timeout and `STALE_SEQ`, out-of-order waves, a 30-request rush, holds and hourly capacity, verdicts, confirmed-fraud payees, freezes, INTERNAL transfers, features across a `RULES_UPDATE`, 422 handling |
+| `test/compiler.test.js` | About 70 rule texts in the desk's conventions, covering every family, and their exact compiled form |
+| `test/robustness.test.js` | 300 fuzzed events (never a 500, never non-JSON); 20 concurrent nights with bursts (exact balances, low latency) |
+| `test/replay.js` | Replays `Night_Watch_Night_0.json` and compares every graded field, locally or against a deployed URL |
+
+**Reliability.** An unexpected error on one event is answered with the ruleset default and never stalls the night. Process-level handlers keep the server up. Rule phrases that map to no keyword are logged as `[compiler] ...` warnings.
+
 ## Interpretation choices (ambiguities in the statement)
 
 1. **Several matched rules.** The final decision is the most severe one: DECLINE > HOLD > APPROVE. §10.2 step 6 says "any matched DECLINE rule", which implies this. `reason_codes` holds the reasons of all matched rules in evaluation order, deduplicated, with `NONE` dropped when other reasons exist. When no rule matches, it is the default's decision and reason.
 2. **Duplicates** are compared on the whole payload except `received_at`, which is network metadata.
 3. **Validation order** is: JSON, envelope, type, fields, session, account, then duplicate/stale. The statement guarantees that each invalid event has exactly one problem, so the order rarely matters.
-4. **Timestamps** must have the exact `+06:00` form. Any other form is `INVALID_FIELD`.
+4. **Lost events.** When the gap timeout fires, every missing seq below the lowest waiting event is given up at once. Two lost events in a row therefore cost one timeout, not two.
+5. **Timestamps** must have the exact `+06:00` form. Any other form is `INVALID_FIELD`.
 
 ## Run, test, deploy
 
 ```bash
 npm start                 # PORT env var, default 8080
-npm test                  # unit + compiler tests, then replays Night 0
+npm test                  # mechanics, compiler, fuzz and load tests, then replays Night 0
 node test/replay.js Night_Watch_Night_0.json https://<base-url>   # replay against a deployment
 ```
 

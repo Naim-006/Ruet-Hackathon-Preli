@@ -51,6 +51,9 @@ function createServer() {
 }
 
 if (require.main === module) {
+  // Stay up for the whole evaluation window: log and continue on unexpected errors.
+  process.on('uncaughtException', (e) => console.error('uncaughtException', e));
+  process.on('unhandledRejection', (e) => console.error('unhandledRejection', e));
   const port = Number(process.env.PORT) || 8080;
   const server = createServer();
   server.keepAliveTimeout = 65000;

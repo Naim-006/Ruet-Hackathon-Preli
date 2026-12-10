@@ -104,7 +104,7 @@ function kindsIn(text) {
   if (/card\s+payments?|card\s+transactions?|card\s+charges?|charges?\s+on\s+(?:the|this)\s+card|paid\s+by\s+card|card\s+was\s+used|uses?\s+of\s+(?:the|this)\s+card/.test(text)) k.add('CARD_TXN');
   if (/bill\s+payments?|\bbills?\b|paid\s+a\s+bill/.test(text)) k.add('BILL_PAY');
   if (/\blog-?ins?\b|\blog\s+in\b|logged\s+in|logging\s+in|sign(?:ed)?\s+in/.test(text)) k.add('LOGIN');
-  if (/sim\s+(?:card\s+)?(?:swap|was\s+swapped|swapped|replace)/.test(text)) k.add('SIM_SWAP');
+  if (/sim\s+(?:card\s+)?(?:swap|was\s+swapped|swapped|replace|was\s+replaced|got\s+replaced)/.test(text)) k.add('SIM_SWAP');
   if (/device\s+changes?|changed\s+(?:their|the|his|her)\s+device|moved\s+(?:the\s+account\s+)?to\s+a\s+new\s+device|switched\s+(?:to\s+a\s+new\s+)?devices?/.test(text)) k.add('DEVICE_CHANGE');
   if (/password\s+(?:was\s+)?resets?|reset\s+(?:their|the|his|her)\s+password|password\s+was\s+reset/.test(text)) k.add('PASSWORD_RESET');
   return k;
@@ -153,16 +153,11 @@ function maskCondition(cond, quotes) {
   });
 
   // Age bands.
-  s = s.replace(/\b(?:aged?\s+|age\s+band\s+(?:of\s+)?)?(18|26|36|46)\s*(?:-|to)\s*(25|35|45|59)\b(?:\s+years?(?:\s+old)?)?/g, (_, a, b) => ` ⟦age:${a}-${b}⟧ `);
-  s = s.replace(/\b(?:aged?\s+)?60\s*(?:\+|or\s+(?:more|older|over|above))(?:\s+years?(?:\s+old)?)?/g, ' ⟦age:60+⟧ ');
-
-  // Lists of event kinds ("transfers, MFS cash-outs, card payments or bill payments").
-  s = s.replace(KIND_LIST_RE, (m) => {
-    const k = [...kindsIn(m)].sort().join('+');
-    return k ? ` ⟦kinds:${k}⟧ ` : m;
-  });
-  s = s.replace(/\bcity\s+or\s+district\b|\bdistrict\s+or\s+city\b/g, 'city');
-  s = s.replace(/\bis\s+(?:missing\s+or\s+null|null\s+or\s+missing)\b|\bis\s+missing\b/g, ' ⟦missing⟧ ');
+  // Only when it is really an age: "aged 60 or more", "60 or older", "60+", "18-25", "aged 26 to 35".
+  s = s.replace(/\b(?:aged?\s+(?:between\s+)?|age\s+band\s+(?:of\s+|is\s+)?)(18|26|36|46)\s*(?:-|to|and)\s*(25|35|45|59)\b(?:\s+years?(?:\s+old)?)?/g, (_, a, b) => ` ⟦age:${a}-${b}⟧ `);
+  s = s.replace(/(?<![\w:-])(18|26|36|46)-(25|35|45|59)(?![\w-])/g, (_, a, b) => ` ⟦age:${a}-${b}⟧ `);
+  s = s.replace(/\b(?:aged?\s+|age\s+band\s+(?:of\s+|is\s+)?)60\s*(?:\+|or\s+(?:more|older|over|above))(?:\s+years?(?:\s+old)?)?/g, ' ⟦age:60+⟧ ');
+  s = s.replace(/(?<![\w:-])60\s*(?:\+|or\s+older|years?\s+(?:old\s+)?or\s+(?:more|older))(?![\w])/g, ' ⟦age:60+⟧ ');
 
   // Value lists.
   const LIST_HEAD = /\b(contains\s+any|includes\s+any|has\s+any|is\s+not\s+one|is\s+none|is\s+one|are\s+none|are\s+one|was\s+one|was\s+none|none|one)\s+of(?:\s+(?:these|the\s+following))?(?:\s+(?:values|words|strings|places|cities|countries|categories|options))?(?:\s*,?\s*ignoring\s+case)?\s*:?\s*/g;
@@ -199,6 +194,14 @@ function maskCondition(cond, quotes) {
   }
   s = out + s.slice(last);
 
+  // Lists of event kinds ("transfers, MFS cash-outs, card payments or bill payments").
+  s = s.replace(KIND_LIST_RE, (m) => {
+    const k = [...kindsIn(m)].sort().join('+');
+    return k ? ` ⟦kinds:${k}⟧ ` : m;
+  });
+  s = s.replace(/\bcity\s+or\s+district\b|\bdistrict\s+or\s+city\b/g, 'city');
+  s = s.replace(/\bis\s+(?:missing\s+or\s+null|null\s+or\s+missing)\b|\bis\s+missing\b/g, ' ⟦missing⟧ ');
+
   // "counting this one" / "including this one" (the current event also counts).
   s = s.replace(/\s*,?\s*\(?\b(?:counting|including|includ(?:es|ing)|plus|together\s+with|as\s+well\s+as)\s+(?:this|the\s+current)\s+(?:one|event|payment|transaction|transfer|cash-?\s?out|card\s+payment|bill\s+payment)(?:\s+(?:too|itself|as\s+well))?\)?\s*,?/g, ' ⟦inc⟧ ');
   s = s.replace(/\s*,?\s*\(?\b(?:with\s+)?this\s+(?:one|event|payment|transaction)\s+(?:included|counted|counting|also\s+counts|counts\s+too|counts\s+as\s+well)\)?\s*,?/g, ' ⟦inc⟧ ');
@@ -213,8 +216,8 @@ function maskCondition(cond, quotes) {
   // Numeric comparisons.
   const U = String.raw`(?:\s+(?:taka|tk|bdt|minutes?|mins?|times?|days?|hours?|percent|per\s?cent|%|ago|different|distinct|separate|outgoing|payments?|transfers?|cash-?\s?outs?|logins?|failed|attempts?|accounts?|agents?|devices?|customers?|people|senders?|payers?|card|bill|mfs|of\s+them|in\s+total|altogether))*`;
   const num = String.raw`(?:the\s+number\s+)?(-?\d+)`;
-  s = s.replace(new RegExp(String.raw`(?<![\w-])${num}(${U})\s*,?\s+or\s+(more|greater|higher|longer|above|over|earlier|older|less|fewer|lower|smaller|shorter|below|under|later|newer)\b`, 'g'),
-    (_, n, units, w) => ` ⟦cmp:${/more|greater|higher|longer|above|over|earlier|older/.test(w) ? 'gte' : 'lte'}:${n}⟧${units} `);
+  s = s.replace(new RegExp(String.raw`(?<![\w-])${num}(${U})\s*,?\s+or\s+(more|greater|higher|longer|above|over|older|less|fewer|lower|smaller|shorter|below|under)\b`, 'g'),
+    (_, n, units, w) => ` ⟦cmp:${/more|greater|higher|longer|above|over|older/.test(w) ? 'gte' : 'lte'}:${n}⟧${units} `);
   s = s.replace(new RegExp(String.raw`\b(?:at\s+least|no\s+less\s+than|not\s+less\s+than|no\s+fewer\s+than|not\s+fewer\s+than|a\s+minimum\s+of|minimum\s+of)\s+${num}`, 'g'), (_, n) => ` ⟦cmp:gte:${n}⟧ `);
   s = s.replace(new RegExp(String.raw`\b(?:no\s+more\s+than|not\s+more\s+than|at\s+most|a\s+maximum\s+of|maximum\s+of|no\s+greater\s+than|not\s+greater\s+than)\s+${num}`, 'g'), (_, n) => ` ⟦cmp:lte:${n}⟧ `);
   s = s.replace(new RegExp(String.raw`\b(?:more\s+than|greater\s+than|higher\s+than|larger\s+than|bigger\s+than|over|above|exceeds|exceeding|in\s+excess\s+of)\s+${num}`, 'g'), (_, n) => ` ⟦cmp:gt:${n}⟧ `);
@@ -816,6 +819,11 @@ function compileRuleset(raw) {
     return { id: String(r.id), priority: Number(r.priority) || 0, enabled: r.enabled !== false, ...compiled };
   });
   rules.sort((a, b) => (a.priority - b.priority) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (const r of rules) {
+    if (r.enabled && r.warnings && r.warnings.length) {
+      console.warn(`[compiler] rule ${r.id}: phrase(s) read as an undefined (missing) fact: ${JSON.stringify(r.warnings)}`);
+    }
+  }
   if (process.env.DEBUG_RULES) {
     for (const r of rules) console.error(JSON.stringify({ id: r.id, when: r.when, then: r.then, stop: r.stop, warnings: r.warnings }));
   }
