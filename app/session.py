@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -12,7 +13,7 @@ from typing import Any
 from app.compiler import compile_ruleset
 from app.engine import collect_referenced_facts, evaluate_ruleset
 from app.facts import DHAKA_TZ, HistoryRecord, resolve_fact
-from app.keywords import MONEY_IN_TYPES, MONEY_OUT_TYPES
+from app.keywords import DECISIONS, FRAUD_REASONS, MONEY_IN_TYPES, MONEY_OUT_TYPES
 from app.validation import (
     CompiledRuleset,
     ValidationError,
@@ -90,6 +91,7 @@ class SessionState:
     pending: dict[int, PendingSlot] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     gap_task: asyncio.Task[None] | None = None
+    ended: bool = False
 
     def _cancel_gap_task(self) -> None:
         if self.gap_task is not None and not self.gap_task.done():
@@ -108,9 +110,10 @@ class SessionState:
     async def _run_gap_timer(self, target_seq: int) -> None:
         try:
             # Cap cumulative wait so buffered events never breach the 8s HTTP timeout
+            max_wait_s = float(os.environ.get("NW_MAX_GAP_WAIT_S", "5.5"))
             now = time.monotonic()
             oldest_wait = max((now - slot.arrived_at) for slot in self.pending.values()) if self.pending else 0.0
-            remaining_budget = max(0.05, 5.5 - oldest_wait)
+            remaining_budget = max(0.05, max_wait_s - oldest_wait)
             timeout_s = min(self.gap_timeout_ms / 1000.0, remaining_budget)
             await asyncio.sleep(timeout_s)
         except asyncio.CancelledError:
@@ -152,17 +155,18 @@ class SessionState:
         if ev_type == "SESSION_START":
             rules_raw = payload["config"]["rules"]
             # Store default even if compilation fails (Rule Language §1.8)
-            default_dec = rules_raw["default"]["decision"]
-            default_rsn = rules_raw["default"]["reason"]
+            raw_def = rules_raw.get("default") if isinstance(rules_raw, dict) else None
+            default_dec = raw_def.get("decision", "APPROVE") if isinstance(raw_def, dict) else "APPROVE"
+            default_rsn = raw_def.get("reason", "NONE") if isinstance(raw_def, dict) else "NONE"
             try:
                 compiled = await asyncio.to_thread(compile_ruleset, rules_raw)
                 self.ruleset = compiled
                 status, body = 200, dict(ACK_BODY)
             except Exception:  # noqa: BLE001 - any failure to compile is a 422
                 self.ruleset = CompiledRuleset(
-                    version=str(rules_raw.get("version", "")),
-                    default_decision=default_dec,
-                    default_reason=default_rsn,
+                    version=str(rules_raw.get("version", "")) if isinstance(rules_raw, dict) else "",
+                    default_decision=default_dec if default_dec in DECISIONS else "APPROVE",
+                    default_reason=default_rsn if default_rsn in FRAUD_REASONS else "NONE",
                     rules=[],
                 )
                 status, body = 422, {"error": "COMPILATION_FAILED"}
@@ -184,6 +188,7 @@ class SessionState:
             return status, body
 
         if ev_type == "SESSION_END":
+            self.ended = True
             status, body = 200, dict(ACK_BODY)
             self.completed[seq] = StoredResult(payload_canon, status, body)
             return status, body
@@ -359,9 +364,19 @@ class SessionState:
 class SessionManager:
     """Manages isolated sessions and routes events."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_sessions: int = 1024) -> None:
         self._sessions: dict[str, SessionState] = {}
+        self._max_sessions = max_sessions
         self._global_lock = asyncio.Lock()
+
+    def _evict_ended_if_needed_locked(self) -> None:
+        if len(self._sessions) < self._max_sessions:
+            return
+        ended_ids = [sid for sid, st in self._sessions.items() if st.ended and not st.pending]
+        for sid in ended_ids:
+            if len(self._sessions) < self._max_sessions:
+                break
+            del self._sessions[sid]
 
     async def handle_event(self, payload: Any) -> tuple[int, dict[str, Any]]:
         try:
@@ -384,6 +399,7 @@ class SessionManager:
                 except ValidationError as err:
                     return err.status_code, {"error": err.code}
 
+                self._evict_ended_if_needed_locked()
                 cfg = payload["config"]
                 accounts = {a["account_id"]: a["balance"] for a in cfg["accounts"]}
                 session = SessionState(
@@ -395,6 +411,8 @@ class SessionManager:
                 )
                 self._sessions[session_id] = session
             else:
+                if ev_type == "SESSION_START" and seq != 1:
+                    return 400, {"error": "INVALID_FIELD"}
                 # Validate event body against existing session's accounts
                 try:
                     validate_event_body(payload, ev_type, session.account_ids)

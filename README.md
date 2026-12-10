@@ -27,7 +27,14 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ## Run Tests
 
 ```bash
-python -m unittest discover -s tests -v
+pip install -r requirements-dev.txt
+python -m pytest -v
+```
+
+To verify a running server (including Night 0 replay and concurrency burst):
+
+```bash
+python verify_live.py http://127.0.0.1:8000
 ```
 
 ## Deployment (Render / Docker)

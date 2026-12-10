@@ -172,10 +172,14 @@ def validate_event_body(payload: dict[str, Any], ev_type: str, session_accounts:
         accts = _require_present(cfg, "accounts", "config")
         if not isinstance(accts, list):
             raise ValidationError("INVALID_FIELD", 400, "config.accounts must be array")
+        seen_accounts: set[str] = set()
         for i, item in enumerate(accts):
             if not isinstance(item, dict):
                 raise ValidationError("INVALID_FIELD", 400, f"config.accounts[{i}] must be object")
-            _require_str(item, "account_id", f"config.accounts[{i}]", non_empty=True)
+            acct_id = _require_str(item, "account_id", f"config.accounts[{i}]", non_empty=True)
+            if acct_id in seen_accounts:
+                raise ValidationError("INVALID_FIELD", 400, f"Duplicate account_id {acct_id}")
+            seen_accounts.add(acct_id)
             _require_str(item, "customer_id", f"config.accounts[{i}]", non_empty=True)
             _require_int(item, "balance", f"config.accounts[{i}]", min_val=0)
         _require_dict(cfg, "rules", "config")

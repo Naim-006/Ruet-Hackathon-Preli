@@ -27,7 +27,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
-from app.validation import CompiledRule, CompiledRuleset
+from app.keywords import DECISIONS, FRAUD_REASONS
+from app.validation import CompiledRule, CompiledRuleset, is_strict_int
 
 
 class CompilationError(Exception):
@@ -285,7 +286,7 @@ _TYPE_NOUN_END = re.compile(
 _TYPE_NOUN_START = re.compile(
     r"^(?:an?\s+)?(?:mfs|transfers?|cash-?\s?outs?|card|bill|log-?\s?ins?|password|sim|device\s+changes?|beneficiary|salary|incoming|transactions?)\b")
 _NON_CONNECTOR_AFTER = re.compile(
-    r"^(?:more|less|fewer|greater|older|higher|lower|null|missing|not)\b")
+    r"^(?:more|less|fewer|greater|older|higher|lower|null|missing|not|equal(?:\s+to)?)\b")
 
 
 def _connectors(s: str, word: str) -> list[tuple[int, int]]:
@@ -457,15 +458,30 @@ def _starts_group(s: str, parts: list[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 _BOUND_PRE = re.compile(
-    r"\b(at\s+least|no\s+(?:more|fewer|less)\s+than|at\s+most|more\s+than|greater\s+than|less\s+than|fewer\s+than)\s+(?:the\s+number\s+)?(-?\d+)\b")
+    r"\b((?:greater|more)\s+than\s+or\s+equal\s+to|(?:less|fewer)\s+than\s+or\s+equal\s+to|"
+    r"at\s+least|no\s+(?:more|fewer|less)\s+than|at\s+most|more\s+than|greater\s+than|less\s+than|fewer\s+than)"
+    r"\s+(?:the\s+number\s+)?(-?\d+)\b")
 _BOUND_POST = re.compile(
     r"(?<![\w.])(-?\d+)\s+((?:taka|tk|minutes?|mins?|days?|times?|percent|%|outgoing\s+payments?|payments?|failed\s+log-?\s?ins?|log-?\s?ins?|"
     r"transfers?|cash-?\s?outs?|card\s+payments?|bill\s+payments?|attempts?|or\s+more\s+times)\s+)?(ago\s+)?"
     r"(or\s+more|or\s+less|or\s+fewer|or\s+greater|or\s+higher|or\s+lower|or\s+above|or\s+longer)\b")
 _POST_OPS = {"or more": "gte", "or greater": "gte", "or higher": "gte", "or above": "gte", "or longer": "gte",
              "or less": "lte", "or fewer": "lte", "or lower": "lte"}
-_PRE_OPS = {"at least": "gte", "no more than": "lte", "no fewer than": "gte", "no less than": "gte",
-            "at most": "lte", "more than": "gt", "greater than": "gt", "less than": "lt", "fewer than": "lt"}
+_PRE_OPS = {
+    "greater than or equal to": "gte",
+    "more than or equal to": "gte",
+    "less than or equal to": "lte",
+    "fewer than or equal to": "lte",
+    "at least": "gte",
+    "no more than": "lte",
+    "no fewer than": "gte",
+    "no less than": "gte",
+    "at most": "lte",
+    "more than": "gt",
+    "greater than": "gt",
+    "less than": "lt",
+    "fewer than": "lt",
+}
 
 _FILTER_CUE = re.compile(
     r"(?:\b(?:of|worth|amounting\s+to|amounts?(?:\s+of)?|valued\s+at|sized|with\s+(?:an?\s+)?amounts?(?:\s+of)?|"
@@ -726,6 +742,20 @@ def _special_leaf(s: str, quotes: list[str]) -> dict[str, Any] | None:
     m = re.search(r"\bverdict\s+(?:is|was|says)\s+(fraud|legit(?:imate)?)\b", s)
     if m:
         return {"fact": "event.verdict", "op": "eq", "value": "FRAUD" if m.group(1) == "fraud" else "LEGIT"}
+    # Negated login success ("the login failed", "the login did not succeed").
+    if re.fullmatch(
+        r"(?:the\s+)?(?:log-?\s?in|sign-?\s?in)\s+(?:failed|was\s+unsuccessful|did\s+(?:not|n't)\s+(?:work|succeed)|didn't\s+(?:work|succeed))",
+        s,
+    ):
+        return {"fact": "event.success", "op": "eq", "value": False}
+    # Outside home city ("outside the customer's home city").
+    if re.fullmatch(
+        r"(?:(?:it|this|the\s+(?:event|payment|transaction|transfer|cash-?\s?out))\s+(?:is|was|happened|took\s+place|was\s+made)\s+)?"
+        r"(?:outside|away\s+from|not\s+(?:in|at|from))\s+(?:the\s+)?(?:customer'?s?|their|his|her)\s+(?:own\s+)?(?:home|usual)\s+"
+        r"(?:city|district|geo|area|town|location|place)",
+        s,
+    ):
+        return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
     return None
 
 
@@ -1181,12 +1211,18 @@ def compile_ruleset(rules_obj: dict[str, Any]) -> CompiledRuleset:
         rules = rules_obj.get("rules") or []
     except (KeyError, TypeError) as exc:
         raise CompilationError("malformed ruleset") from exc
+    if default_decision not in DECISIONS or default_reason not in FRAUD_REASONS:
+        raise CompilationError("invalid default decision or reason")
+    if not isinstance(rules, list):
+        raise CompilationError("rules must be a list")
     compiled: list[CompiledRule] = []
     for r in rules:
         try:
             rid, prio, enabled = r["id"], r["priority"], bool(r.get("enabled", True))
         except (KeyError, TypeError) as exc:
             raise CompilationError("malformed rule") from exc
+        if not isinstance(rid, str) or not rid or not is_strict_int(prio):
+            raise CompilationError("invalid rule id or priority")
         if not enabled:
             # Disabled rules are skipped completely: no need to understand them.
             compiled.append(CompiledRule(rid, prio, False, {"all": []}, "APPROVE", "NONE", False, False))

@@ -45,6 +45,8 @@ def main() -> int:
         assert resp.status == 200 and health_body.get("status") == "ok"
 
     night0_path = Path(__file__).resolve().parent / "problem_set" / "Night_Watch_Night_0.json"
+    if not night0_path.exists():
+        night0_path = Path(__file__).resolve().parent / "tests" / "fixtures" / "Night_Watch_Night_0.json"
     if night0_path.exists():
         data = json.loads(night0_path.read_text(encoding="utf-8"))
         sid = f"LIVE-N0-{int(time.time())}"

@@ -554,3 +554,132 @@ async def test_analyst_verdict_unknown_ref_and_double_verdict_noop(client: httpx
     await post(client, {"session_id": sid, "seq": 5, "type": "ANALYST_VERDICT", "ts": ts(4), "received_at": ts(4), "ref_seq": 3, "verdict": "FRAUD"})
     st6, b6 = await post(client, transfer_ev(sid, 6, amount=100, minute=5))
     assert b6["balance_after"] == 99900
+
+
+# ===========================================================================
+# 5. Regression tests for compiler/validation/session hardening
+# ===========================================================================
+
+@pytest.mark.parametrize(
+    "phrase,expected",
+    [
+        ("the amount is greater than or equal to 5000", {"fact": "event.amount", "op": "gte", "value": 5000}),
+        ("the amount is less than or equal to 250", {"fact": "event.amount", "op": "lte", "value": 250}),
+        ("the login failed", {"fact": "event.success", "op": "eq", "value": False}),
+        ("the login did not succeed", {"fact": "event.success", "op": "eq", "value": False}),
+        ("the event was made outside the customer's home city", {"fact": "txn.geo_is_home", "op": "eq", "value": False}),
+        ("outside the customer's usual city", {"fact": "txn.geo_is_home", "op": "eq", "value": False}),
+    ],
+)
+def test_hardened_compiler_phrases(phrase: str, expected: dict):
+    assert compile_rule_text("If " + phrase + TAIL)["when"] == expected
+
+
+def test_compile_ruleset_rejects_invalid_default_and_metadata():
+    from app.compiler import compile_ruleset
+
+    with pytest.raises(CompilationError):
+        compile_ruleset({"version": "1", "default": {"decision": "MAYBE", "reason": "NONE"}, "rules": []})
+    with pytest.raises(CompilationError):
+        compile_ruleset({"version": "1", "default": {"decision": "APPROVE", "reason": "BAD_RSN"}, "rules": []})
+    with pytest.raises(CompilationError):
+        compile_ruleset(
+            {
+                "version": "1",
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": [{"id": "", "priority": 1, "enabled": True, "text": "If the amount is 1 or more, hold it for the analysts as mule activity and keep checking the rest."}],
+            }
+        )
+    with pytest.raises(CompilationError):
+        compile_ruleset(
+            {
+                "version": "1",
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": [{"id": "R1", "priority": True, "enabled": True, "text": "If the amount is 1 or more, hold it for the analysts as mule activity and keep checking the rest."}],
+            }
+        )
+
+
+async def test_duplicate_accounts_and_late_session_start_rejected(client: httpx.AsyncClient):
+    sid_dup = new_sid()
+    st_dup, body_dup = await post(
+        client,
+        start_ev(
+            sid_dup,
+            accounts=[
+                {"account_id": "A-1", "customer_id": "C-1", "balance": 100},
+                {"account_id": "A-1", "customer_id": "C-2", "balance": 200},
+            ],
+        ),
+    )
+    assert (st_dup, body_dup) == (400, {"error": "INVALID_FIELD"})
+
+    sid = new_sid()
+    assert (await post(client, start_ev(sid)))[0] == 200
+    # Late SESSION_START with seq=2 must be rejected 400 INVALID_FIELD
+    st_late, body_late = await post(client, start_ev(sid, seq=2))
+    assert (st_late, body_late) == (400, {"error": "INVALID_FIELD"})
+
+    # Malformed default on SESSION_START returns 422 without crashing and falls back safely
+    sid_bad_def = new_sid()
+    st_def, body_def = await post(
+        client,
+        start_ev(sid_bad_def, rules={"version": "X", "default": {"decision": "BOGUS", "reason": "NONE"}, "rules": []}),
+    )
+    assert (st_def, body_def) == (422, {"error": "COMPILATION_FAILED"})
+    st_tr, body_tr = await post(client, transfer_ev(sid_bad_def, 2, amount=10, minute=1))
+    assert st_tr == 200 and body_tr["decision"] == "APPROVE"
+
+
+async def test_session_manager_evicts_ended_sessions_only():
+    from app.session import SessionManager
+
+    mgr = SessionManager(max_sessions=2)
+    await mgr.handle_event(start_ev("E-1"))
+    await mgr.handle_event({"session_id": "E-1", "seq": 2, "type": "SESSION_END", "ts": ts(1), "received_at": ts(1)})
+    await mgr.handle_event(start_ev("E-2"))  # active (not ended)
+    await mgr.handle_event(start_ev("E-3"))  # triggers eviction of ended E-1
+    assert "E-1" not in mgr._sessions
+    assert "E-2" in mgr._sessions and "E-3" in mgr._sessions
+
+
+async def test_concurrent_hold_reservation_and_capacity_race(client: httpx.AsyncClient):
+    import random
+
+    sid = new_sid()
+    rules = {
+        "version": "RACE-1",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-HOLD-ALL",
+                "priority": 1,
+                "enabled": True,
+                "text": "If the amount is 3000 or more, hold it for the analysts as mule activity and keep checking the rest.",
+            }
+        ],
+    }
+    await post(
+        client,
+        start_ev(
+            sid,
+            rules=rules,
+            cap=2,
+            accounts=[
+                {"account_id": "A-1", "customer_id": "C-100", "balance": 10000},
+                {"account_id": "A-2", "customer_id": "C-200", "balance": 0},
+            ],
+        ),
+    )
+    evs = [transfer_ev(sid, s, amount=3000, minute=s, cp="A-2", rail="INTERNAL") for s in range(2, 12)]
+    random.Random(42).shuffle(evs)
+    res = await asyncio.gather(*(post(client, e) for e in evs))
+    by_seq = {e["seq"]: body for e, (st, body) in zip(evs, res) if st == 200}
+    assert len(by_seq) == 10
+    assert by_seq[2]["decision"] == "HOLD" and by_seq[2]["balance_after"] == 7000
+    assert by_seq[3]["decision"] == "HOLD" and by_seq[3]["balance_after"] == 4000
+    assert by_seq[4]["decision"] == "APPROVE" and by_seq[4]["reason_codes"] == ["HOLD_CAPACITY_EXCEEDED"]
+    assert by_seq[4]["balance_after"] == 1000
+    for s in range(5, 12):
+        assert by_seq[s]["decision"] == "DECLINE" and by_seq[s]["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+        assert by_seq[s]["balance_after"] == 1000
