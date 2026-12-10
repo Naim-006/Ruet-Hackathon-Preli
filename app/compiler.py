@@ -1075,8 +1075,8 @@ _EVENT_FIELDS: list[tuple[str, str]] = [
     (r"\bagent\b", "event.agent_id"),
     (r"\brail\b", "event.rail"),
     (r"\bmemo\b|\bnote\b|\breference\s+text\b|\bmessage\b", "event.memo"),
-    (r"\bold\s+device\b|\bdevice\s+before\b|\bprevious\s+device\b|\bdevice\s+(?:it|they)\s+(?:moved|changed|switched)\s+from\b", "event.old_device_id"),
-    (r"\bnew\s+device\b|\bdevice\s+after\b|\bdevice\s+(?:it|they)\s+(?:moved|changed|switched)\s+to\b", "event.new_device_id"),
+    (r"\bold\s+device\b|\bdevice\s+before\b|\bprevious\s+device\b|\bdevice\s+(?:it|they|(?:the|this)\s+customer)\s+(?:moved|changed|switched)\s+from\b", "event.old_device_id"),
+    (r"\bnew\s+device\b|\bdevice\s+after\b|\bdevice\s+(?:it|they|(?:the|this)\s+customer)\s+(?:moved|changed|switched)\s+to\b", "event.new_device_id"),
     (r"\bdevice\b|\bphone\b", "event.device_id"),
     (r"\bmethod\b|\bhow\s+the\s+password\s+was\s+reset\b", "event.method"),
     (r"\b(?:login|log\s+in)\s+(?:worked|succeeded|was\s+successful)\b|\bsuccess\b", "event.success"),
@@ -1113,7 +1113,7 @@ def _identify_cached(subject: str, numeric: tuple[tuple[str, int], ...], full: s
         return "txn.hour"
     if re.search(r"\bfraudsters?\b|\bconfirmed\b.*\bfraud|\bfraud\b.*\bconfirmed\b", s):
         return "counterparty.confirmed_fraud"
-    if re.search(r"\b(?:has|have|had)\s*(?:not|n't)\s+(?:been\s+)?paid\b|\bnot\s+been\s+paid\b|\bnever\s+(?:been\s+)?(?:paid|sent\s+money\s+to|transferred)|\bnew\s+payee\b|\bpayee\s+(?:is|was)\s+new\b|\bpayee\s+(?:they|the\s+customer|this\s+customer)\s+(?:has|have)\s+(?:not|never)\b|\bfirst[\s-]time\s+payee\b|\bpayee\b.*\b(?:is\s+)?new\b|\bnot\s+paid\s+before\b|\bpaying\s+for\s+the\s+first\s+time\b", s):
+    if re.search(r"\b(?:has|have|had)\s*(?:not|n't)\s+(?:been\s+)?paid\b|\bnot\s+been\s+paid\b|\bnever\s+(?:been\s+)?(?:paid|sent\s+money\s+to|transferred)|\bnew\s+payee\b|\bpayee\s+(?:is|was)\s+new\b|\bpayee\s+(?:they|the\s+customer|this\s+customer)\s+(?:has|have)\s+(?:not|never)\b|\bfirst[\s-]time\s+payee\b|\bpayee\b.*\b(?:is\s+)?new\b|\bnot\s+paid\s+before\b|\bpaying\s+(?:(?:this|the)\s+payee\s+)?for\s+the\s+first\s+time\b", s):
         return "counterparty.is_new"
     if re.search(r"\bhome\b|\busual\s+(?:city|district|place|location|area)\b", s):
         rest = re.sub(r"(?:the\s+)?(?:customer'?s?|their|his|her)?\s*(?:own\s+)?(?:home|usual)\s+(?:city|district|geo|area|town|location|place)(?:\s+or\s+district)?|\bhome\b", " ", s)
