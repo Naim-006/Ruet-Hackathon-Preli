@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from app.compiler import CompilationError, compile_ruleset
+from app.compiler import compile_ruleset
 from app.engine import collect_referenced_facts, evaluate_ruleset
 from app.facts import DHAKA_TZ, HistoryRecord, resolve_fact
 from app.keywords import MONEY_IN_TYPES, MONEY_OUT_TYPES
@@ -29,6 +29,13 @@ ACK_BODY: dict[str, Any] = {
 
 
 def canonical_json(obj: Any) -> str:
+    """Identity of a delivery for duplicate detection.
+
+    ``received_at`` is excluded: it is network delay, not part of the event
+    (Problem Statement §7.2), so a re-delivery may carry a different value.
+    """
+    if isinstance(obj, dict) and "received_at" in obj:
+        obj = {k: v for k, v in obj.items() if k != "received_at"}
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -112,9 +119,12 @@ class SessionState:
         async with self.lock:
             if not self.pending or self.next_expected_seq != target_seq:
                 return
-            # Give up on target_seq
-            self.skipped_seqs.add(target_seq)
-            self.next_expected_seq += 1
+            # Give up on every missing seq below the earliest buffered one:
+            # the night has moved past them (late copies get STALE_SEQ).
+            first_pending = min(self.pending)
+            while self.next_expected_seq < first_pending:
+                self.skipped_seqs.add(self.next_expected_seq)
+                self.next_expected_seq += 1
             await self._drain_pending_locked()
             self.gap_task = None
             if self.pending:
@@ -148,7 +158,7 @@ class SessionState:
                 compiled = await asyncio.to_thread(compile_ruleset, rules_raw)
                 self.ruleset = compiled
                 status, body = 200, dict(ACK_BODY)
-            except CompilationError:
+            except Exception:  # noqa: BLE001 - any failure to compile is a 422
                 self.ruleset = CompiledRuleset(
                     version=str(rules_raw.get("version", "")),
                     default_decision=default_dec,
@@ -166,7 +176,7 @@ class SessionState:
                 compiled = await asyncio.to_thread(compile_ruleset, rules_raw)
                 self.ruleset = compiled
                 status, body = 200, dict(ACK_BODY)
-            except CompilationError:
+            except Exception:  # noqa: BLE001
                 # Previous ruleset stays in force (Rule Language §1.8)
                 status, body = 422, {"error": "COMPILATION_FAILED"}
 
@@ -270,14 +280,17 @@ class SessionState:
         all_facts_needed, graded_facts_needed = collect_referenced_facts(self.ruleset)
         facts_eval: dict[str, Any] = {}
         for kw in all_facts_needed:
-            facts_eval[kw] = resolve_fact(
-                kw,
-                payload,
-                ts_dt,
-                avail_before,
-                self.confirmed_fraud_payees,
-                self.history,
-            )
+            try:
+                facts_eval[kw] = resolve_fact(
+                    kw,
+                    payload,
+                    ts_dt,
+                    avail_before,
+                    self.confirmed_fraud_payees,
+                    self.history,
+                )
+            except Exception:  # noqa: BLE001 - a fact that cannot be computed is missing
+                facts_eval[kw] = None
 
         facts_out: dict[str, Any] = {kw: facts_eval[kw] for kw in graded_facts_needed}
         decision, reason_codes, matched_rules, freeze_on_decline = evaluate_ruleset(

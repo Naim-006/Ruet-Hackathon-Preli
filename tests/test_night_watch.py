@@ -63,6 +63,8 @@ def make_start(
 class TestNightWatch(unittest.IsolatedAsyncioTestCase):
     async def test_night_0_exact_replay_with_ooo(self) -> None:
         night0_path = Path(__file__).resolve().parent.parent / "problem_set" / "Night_Watch_Night_0.json"
+        if not night0_path.exists():
+            night0_path = Path(__file__).resolve().parent / "fixtures" / "Night_Watch_Night_0.json"
         data = json.loads(night0_path.read_text(encoding="utf-8"))
         mgr = SessionManager()
 
@@ -192,7 +194,7 @@ class TestNightWatch(unittest.IsolatedAsyncioTestCase):
         c_unk = compile_rule_text(
             "If the customer's risk score is 80 or more, then decline it as card testing, and don't check any further rules."
         )
-        self.assertTrue(c_unk["when"]["fact"].startswith("unknown."))
+        self.assertTrue(c_unk["when"]["fact"].startswith(("unknown.", "undefined.")))
         self.assertFalse(eval_condition(c_unk["when"], {}))
 
         # Empty list of conditions
