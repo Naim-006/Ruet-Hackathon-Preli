@@ -87,11 +87,11 @@ class SessionState:
     )
     next_expected_seq: int = 1
     completed: dict[int, StoredResult] = field(default_factory=dict)
-    skipped_seqs: set[int] = field(default_factory=set)
     pending: dict[int, PendingSlot] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     gap_task: asyncio.Task[None] | None = None
     ended: bool = False
+    last_activity_at: float = field(default_factory=time.monotonic)
 
     def _cancel_gap_task(self) -> None:
         if self.gap_task is not None and not self.gap_task.done():
@@ -122,13 +122,11 @@ class SessionState:
         async with self.lock:
             if not self.pending or self.next_expected_seq != target_seq:
                 return
-            # Give up on every missing seq below the earliest buffered one:
-            # the night has moved past them (late copies get STALE_SEQ).
-            first_pending = min(self.pending)
-            while self.next_expected_seq < first_pending:
-                self.skipped_seqs.add(self.next_expected_seq)
-                self.next_expected_seq += 1
+            # O(1) advancement past every missing seq below the earliest buffered one:
+            # any seq < next_expected_seq not in completed gets 409 STALE_SEQ.
+            self.next_expected_seq = min(self.pending)
             await self._drain_pending_locked()
+            self.last_activity_at = time.monotonic()
             self.gap_task = None
             if self.pending:
                 self._ensure_gap_task()
@@ -364,16 +362,36 @@ class SessionState:
 class SessionManager:
     """Manages isolated sessions and routes events."""
 
-    def __init__(self, max_sessions: int = 1024) -> None:
+    def __init__(
+        self,
+        max_sessions: int = 1024,
+        session_ttl_s: float | None = None,
+        max_pending_per_session: int = 4096,
+    ) -> None:
         self._sessions: dict[str, SessionState] = {}
         self._max_sessions = max_sessions
+        self._session_ttl_s = (
+            session_ttl_s
+            if session_ttl_s is not None
+            else float(os.environ.get("NW_SESSION_TTL_S", "300.0"))
+        )
+        self._max_pending_per_session = max_pending_per_session
         self._global_lock = asyncio.Lock()
 
     def _evict_ended_if_needed_locked(self) -> None:
         if len(self._sessions) < self._max_sessions:
             return
-        ended_ids = [sid for sid, st in self._sessions.items() if st.ended and not st.pending]
-        for sid in ended_ids:
+        now = time.monotonic()
+        expired = [
+            (st.last_activity_at, sid)
+            for sid, st in self._sessions.items()
+            if st.ended
+            and not st.pending
+            and st.gap_task is None
+            and (now - st.last_activity_at) >= self._session_ttl_s
+        ]
+        expired.sort()
+        for _, sid in expired:
             if len(self._sessions) < self._max_sessions:
                 break
             del self._sessions[sid]
@@ -423,6 +441,7 @@ class SessionManager:
         wait_future: asyncio.Future[tuple[int, dict[str, Any]]] | None = None
 
         async with session.lock:
+            session.last_activity_at = time.monotonic()
             # 1. Duplicate check in completed
             if seq in session.completed:
                 stored = session.completed[seq]
@@ -437,7 +456,7 @@ class SessionManager:
                     wait_future = slot.future
                 else:
                     return 409, {"error": "PAYLOAD_MISMATCH"}
-            elif seq in session.skipped_seqs or seq < session.next_expected_seq:
+            elif seq < session.next_expected_seq:
                 # 3. Stale seq (slot already passed without it)
                 return 409, {"error": "STALE_SEQ"}
             elif seq == session.next_expected_seq:
@@ -453,6 +472,8 @@ class SessionManager:
                 return status, body
             else:
                 # 5. Future seq (OOO) -> buffer and wait
+                if len(session.pending) >= self._max_pending_per_session:
+                    return 503, {"error": "SESSION_OVERLOADED"}
                 loop = asyncio.get_running_loop()
                 fut: asyncio.Future[tuple[int, dict[str, Any]]] = loop.create_future()
                 session.pending[seq] = PendingSlot(

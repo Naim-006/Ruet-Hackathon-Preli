@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from app.compiler import CompilationError, compile_rule_text
+from app.compiler import compile_rule_text
 from app.engine import eval_condition
 from app.session import SessionManager
 

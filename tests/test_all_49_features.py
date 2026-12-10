@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import unittest
 from datetime import datetime, timedelta
-from typing import Any
 
 from app.compiler import compile_rule_text
 from app.facts import HistoryRecord, compute_builtin_fact, compute_feature, get_event_field

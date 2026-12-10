@@ -115,13 +115,13 @@ _STOP_FALSE_RE = re.compile(
 _FREEZE_RE = re.compile(r"(?:,?\s*(?:and\s+|also\s+)?)freeze\s+(?:the|their|this|that)\s+account")
 
 _EDGE_FILLERS = re.compile(
-    r"^(?:[\s,.;:]+|if\b|when\b|whenever\b|"
+    r"^(?:[\s,.;:]|if\b|when\b|whenever\b|"
     r"where\b(?!\s+(?:the|this|it|that)\s+(?:event|payment|transaction|transfer|cash-?out|card\s+payment|bill\s+payment|login|remittance|money)\s+(?:was|is|were|came|happened|took|occurred)\b)|"
     r"provided\s+that\b|in\s+case\b|and\b|then\b|"
     r"once\s+that\s+matches\b|in\s+that\s+case\b|if\s+so\b|when\s+that\s+happens\b|in\s+which\s+case\b)+"
 )
 _EDGE_FILLERS_END = re.compile(
-    r"(?:[\s,.;:]+|\bthen|\band|\bso|\bin\s+that\s+case|\bif\s+so|\bonce\s+that\s+matches|\bwhen\s+that\s+happens)+$"
+    r"(?:[\s,.;:]|\bthen|\band|\bso|\bin\s+that\s+case|\bif\s+so|\bonce\s+that\s+matches|\bwhen\s+that\s+happens)+$"
 )
 
 
@@ -364,11 +364,11 @@ def _split_commas(s: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
-def _list_items(s: str, word: str, expected: int | None) -> list[str]:
+def _list_items(s: str, word: str, expected: int | None, depth: int = 0) -> list[str]:
     """Items of a spoken list "a, b, and c" (word = and/or)."""
     items: list[str] = []
     for chunk in _split_on(s, word):
-        items.extend(_split_commas(chunk) if _comma_split_ok(chunk) else [chunk])
+        items.extend(_split_commas(chunk) if _comma_split_ok(chunk, depth + 1) else [chunk])
     items = [re.sub(r"^(?:and|or)\s+", "", i).strip() for i in items if i.strip()]
     if expected and len(items) != expected:
         # Fall back: only and/or connectors (commas may be inside items).
@@ -378,13 +378,15 @@ def _list_items(s: str, word: str, expected: int | None) -> list[str]:
     return items
 
 
-def _comma_split_ok(chunk: str) -> bool:
+def _comma_split_ok(chunk: str, depth: int = 1) -> bool:
+    if depth > 12:
+        return False
     pieces = _split_commas(chunk)
     if len(pieces) < 2:
         return False
     for p in pieces:
         try:
-            _parse_cond(p, depth=1)
+            _parse_cond(p, depth=depth)
         except CompilationError:
             return False
     return True
@@ -422,10 +424,10 @@ def _parse_cond(s: str, depth: int = 0) -> dict[str, Any]:
     if m:
         n = m.groupdict().get("n")
         exp = (_NUMWORDS.get(n) or (int(n) if n and n.isdigit() else None)) if n else None
-        return {"all": [_parse_cond(x, depth + 1) for x in _list_items(s[m.end():], "and", exp)]}
+        return {"all": [_parse_cond(x, depth + 1) for x in _list_items(s[m.end():], "and", exp, depth + 1)]}
     m = _ANY_INTRO.match(s)
     if m:
-        return {"any": [_parse_cond(x, depth + 1) for x in _list_items(s[m.end():], "or", None)]}
+        return {"any": [_parse_cond(x, depth + 1) for x in _list_items(s[m.end():], "or", None, depth + 1)]}
     if re.match(r"^both\s+(?!of\s+(?:those|these))", s):
         inner = s[5:].strip()
         parts = _split_on(inner, "and")
@@ -438,7 +440,7 @@ def _parse_cond(s: str, depth: int = 0) -> dict[str, Any]:
             return {"any": [_parse_cond(p, depth + 1) for p in parts]}
 
     # A bare comma list "A, B and C" handled by and-split above; plain comma list:
-    if _comma_split_ok(s):
+    if _comma_split_ok(s, depth + 1):
         return {"all": [_parse_cond(p, depth + 1) for p in _split_commas(s)]}
     return _parse_leaf(s)
 
@@ -1178,6 +1180,12 @@ _AI_CACHE_LOCK = threading.Lock()
 _AI_RULE_CACHE: dict[str, str] = {}
 
 
+def clear_ai_cache() -> None:
+    """Clear cached AI-compiled rules."""
+    with _AI_CACHE_LOCK:
+        _AI_RULE_CACHE.clear()
+
+
 @lru_cache(maxsize=2048)
 def _compile_text_cached(text: str) -> tuple[str, Any]:
     p = _prepare(text)
@@ -1226,6 +1234,10 @@ def _try_ai_compile(text: str, ai_interpreter: AIRuleInterpreter | None) -> dict
     return validated
 
 
+MAX_RULE_TEXT_LENGTH = 8192
+MAX_RULES_PER_RULESET = 500
+
+
 def compile_rule_text(
     text: str,
     *,
@@ -1239,6 +1251,8 @@ def compile_rule_text(
     """
     if not isinstance(text, str) or not text.strip():
         raise CompilationError("empty rule text")
+    if len(text) > MAX_RULE_TEXT_LENGTH:
+        raise CompilationError("rule text exceeds maximum length")
     try:
         out, _ = _compile_text_cached(text)
         return json.loads(out)
@@ -1278,8 +1292,8 @@ def compile_ruleset(
         raise CompilationError("malformed ruleset") from exc
     if default_decision not in DECISIONS or default_reason not in FRAUD_REASONS:
         raise CompilationError("invalid default decision or reason")
-    if not isinstance(rules, list):
-        raise CompilationError("rules must be a list")
+    if not isinstance(rules, list) or len(rules) > MAX_RULES_PER_RULESET:
+        raise CompilationError("rules must be a bounded list")
     compiled: list[CompiledRule] = []
     for r in rules:
         try:

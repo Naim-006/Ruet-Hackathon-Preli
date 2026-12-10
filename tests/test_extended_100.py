@@ -4,9 +4,8 @@ AST strict typing/Unicode, runtime feature/window boundaries, and HTTP API edge 
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
@@ -634,7 +633,7 @@ async def test_duplicate_accounts_and_late_session_start_rejected(client: httpx.
 async def test_session_manager_evicts_ended_sessions_only():
     from app.session import SessionManager
 
-    mgr = SessionManager(max_sessions=2)
+    mgr = SessionManager(max_sessions=2, session_ttl_s=0.0)
     await mgr.handle_event(start_ev("E-1"))
     await mgr.handle_event({"session_id": "E-1", "seq": 2, "type": "SESSION_END", "ts": ts(1), "received_at": ts(1)})
     await mgr.handle_event(start_ev("E-2"))  # active (not ended)

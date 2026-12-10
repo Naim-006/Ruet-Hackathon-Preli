@@ -7,6 +7,7 @@ import io
 import json
 import urllib.error
 import uuid
+from http.client import HTTPMessage
 from typing import Any
 from unittest.mock import patch
 
@@ -20,7 +21,7 @@ from app.ai_helper import (
     get_ai_interpreter,
     validate_ai_rule_payload,
 )
-from app.compiler import CompilationError, compile_rule_text, compile_ruleset
+from app.compiler import CompilationError, compile_rule_text
 from app.main import app
 
 pytestmark = pytest.mark.anyio
@@ -40,11 +41,9 @@ async def client():
 
 @pytest.fixture(autouse=True)
 def _clear_ai_cache():
-    with compiler._AI_CACHE_LOCK:
-        compiler._AI_RULE_CACHE.clear()
+    compiler.clear_ai_cache()
     yield
-    with compiler._AI_CACHE_LOCK:
-        compiler._AI_RULE_CACHE.clear()
+    compiler.clear_ai_cache()
 
 
 def ts(minute: int) -> str:
@@ -63,12 +62,12 @@ CUST = {
 
 
 class SpyAI:
-    def __init__(self, response: dict[str, Any] | None = None, exc: Exception | None = None) -> None:
+    def __init__(self, response: Any = None, exc: Exception | None = None) -> None:
         self.calls: list[str] = []
         self._response = response
         self._exc = exc
 
-    def interpret_rule(self, rule_text: str) -> dict[str, Any] | None:
+    def interpret_rule(self, rule_text: str) -> Any:
         self.calls.append(rule_text)
         if self._exc is not None:
             raise self._exc
@@ -197,7 +196,7 @@ def test_ai_assisted_compilation_for_unusual_valid_phrasing():
 )
 def test_invalid_and_unsupported_ai_outputs_rejected(bad_payload):
     rule = "Hold it for the analysts as mule activity on unusual trigger, and keep checking the rest."
-    spy = SpyAI(response=bad_payload)  # type: ignore[arg-type]
+    spy = SpyAI(response=bad_payload)
     with pytest.raises(CompilationError):
         compile_rule_text(rule, ai_interpreter=spy)
 
@@ -350,14 +349,14 @@ def test_gemini_timeout_invalid_json_and_retry():
             ]
         }
     ).encode("utf-8")
-    err_503 = urllib.error.HTTPError("https://example", 503, "Unavailable", {}, io.BytesIO(b""))
+    err_503 = urllib.error.HTTPError("https://example", 503, "Unavailable", HTTPMessage(), io.BytesIO(b""))
     with patch("urllib.request.urlopen", side_effect=[err_503, _FakeHTTPResponse(good_inner)]) as mock_open:
         out = client.interpret_rule("some rule")
         assert out is not None and out["compilable"] is True
         assert mock_open.call_count == 2
 
     # Non-retryable 400 -> fails immediately without retry
-    err_400 = urllib.error.HTTPError("https://example", 400, "Bad Request", {}, io.BytesIO(b""))
+    err_400 = urllib.error.HTTPError("https://example", 400, "Bad Request", HTTPMessage(), io.BytesIO(b""))
     with patch("urllib.request.urlopen", side_effect=err_400) as mock_open:
         assert client.interpret_rule("some rule") is None
         assert mock_open.call_count == 1
