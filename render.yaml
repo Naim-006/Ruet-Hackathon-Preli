@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: night-watch
+    runtime: node
+    plan: starter        # keep one always-on instance: state is in memory (see README)
+    buildCommand: "true"
+    startCommand: node src/server.js
+    healthCheckPath: /health
+    numInstances: 1

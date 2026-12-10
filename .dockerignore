@@ -1,0 +1,5 @@
+.git
+test
+*.pdf
+*.json
+!package.json
